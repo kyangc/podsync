@@ -26,7 +26,7 @@ const (
 // NewDefaultHTTPClient returns an HTTP client using a cloned default transport
 // with a bounded idle connection timeout to avoid stale edge connections.
 func NewDefaultHTTPClient(timeout time.Duration) *http.Client {
-	var transport http.RoundTripper = http.DefaultTransport
+	transport := http.DefaultTransport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := base.Clone()
 		cloned.IdleConnTimeout = defaultRemoteIdleConnTimeout
