@@ -8,7 +8,7 @@
 - **媒体存储与发布路径**：`/Volumes/4T/PersonalCloud/PublishedMedia/podsync`（4T 外置卷 UUID `3ED22C2E-B087-46D6-8A61-494A45741576`），继续通过原 NFS 门禁暴露到 guest `/mnt/platform-media/podsync`，不新增媒体 VirtioFS 直挂。
 - **可替换租约存储**：位于 Linux VM ext4 本地卷 `podsync-media-lease`（`/var/lib/docker/volumes/podsync-media-lease/_data/lease.json`），两个消费者在 `/run/platform-media-lease` 只读挂载；宿主不可变 ACK 目录 `/Users/chengkangyang/DockerPlatform/runtime/state/media-recovery/podsync/lease` 只读绑定到 `/run/platform-media-host-ack`。
 - **公网入口与域名**：用户订阅与控制面域名为 `https://podsync.kyangc.net`，媒体源站为 `https://media.podsync.kyangc.net`；旧 NAS 容器和 `router.kyangc.com:9092` 已停止。
-- **实际发布与冻结制品清单**：以平台 `deploy/mac-platform/current-release.json` 中 `stacks.podsync` 及恢复器 `config.json` 为准（当前已启用 `media-gate` v2、`lease_stream`、`probe_stream`、`inspect_prefix` 与 `drain_history_archive`）。
+- **实际发布与冻结制品清单**：以平台 `personal-cloud-infra/mac-mini/platform/current-release.json` 中 `stacks.podsync` 及恢复器 `config.json` 为准（当前已启用 `media-gate` v2、`lease_stream`、`probe_stream`、`inspect_prefix` 与 `drain_history_archive`）。
 
 ## 生产运维硬性约定
 
@@ -43,6 +43,7 @@
 
 - **2026-10-25–10-31**：从 NAS 迁入 Mac mini Colima `platform` VM；引入独立 v2 `media-gate`（双时钟 10 秒 TTL、2 秒发布预算、完整 nonce ACK）、Darwin 内核卷属性观察、`lease_stream` 常驻发布器、有限观察重试（`checking` / `waiting` 与永久 `blocked` 隔离）、有界调用诊断以及安全停机排空。
 - **2026-11-01–11-13**：补全有界诊断 guest 阶段与 poll gap 留证；完成个人云存储目录冷迁（`/Volumes/4T/PersonalCloud/runtime`）、启用内置盘 4 GiB swap、完成依赖恢复与宿主重启后播放验收。
+- **2026-12-05**：Colima `platform` 升配至 6 CPU；`podsync`（`1g`）与 `podsync-media-1`（`256m`）补充显式 `mem_limit` 并完成受控对账；`podsync-bgutil-provider-1` 日志策略从 `none` 调整为 `json-file`（`2m × 2`）。
 - **2026-11-22–11-27**：上线 `probe_preflight` 与 Linux ext4 原生租约存储消除 VirtioFS 并发替换 `ENOENT`；随后优化为常驻暖 `probe_stream`（防止高频冷 SSH `[preauth]` 触发误阻塞）、停机前主动卸载 NFS、`drain_history_archive` 与外置大历史归档瘦身 `state.json`。
 
 完整分日事故复盘、证据边界与恢复记录见 [事件与复核总索引](docs/incidents/README.md)（重点参考：[v2 门禁根因](docs/incidents/2026-10-28-recovery-control-plane-root-cause.md)、[有界诊断](docs/incidents/2026-10-31-bounded-diagnostics.md)、[宿主重启恢复](docs/incidents/2026-11-13-reboot-playback-recovery.md)、[探针预算与原生租约](docs/incidents/2026-11-22-probe-write-budget-and-download-review.md)）。
