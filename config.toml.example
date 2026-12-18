@@ -32,6 +32,9 @@ no_listing = false
 # 可选。/health 允许的“最近一次成功更新 feed”最大年龄。
 # 超过这个时间没有任何 feed 成功更新时，/health 会返回 503。
 health_max_feed_age = "24h"
+# 可选。24 小时内下载失败节目数达到该阈值时，/health 才返回 503。
+# 默认为 0（不因单期或零星下载失败返回 503，而返回 200 且 status="degraded" 并保留 failed_episodes 计数）。
+health_max_failed_episodes = 0
 
 # 节目文件存储位置。
 [storage]

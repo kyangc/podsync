@@ -17,10 +17,11 @@ import (
 
 type Server struct {
 	http.Server
-	db               db.Storage
-	healthMaxFeedAge time.Duration
-	mediaLifecycle   MediaLifecycle
-	mediaToken       string
+	db                      db.Storage
+	healthMaxFeedAge        time.Duration
+	healthMaxFailedEpisodes int
+	mediaLifecycle          MediaLifecycle
+	mediaToken              string
 }
 
 type MediaLifecycle interface {
@@ -67,6 +68,10 @@ type Config struct {
 	NoListing bool `toml:"no_listing"`
 	// HealthMaxFeedAge is the maximum age of the latest successful feed update before /health reports unhealthy.
 	HealthMaxFeedAge time.Duration `toml:"health_max_feed_age"`
+	// HealthMaxFailedEpisodes is the minimum number of failed episodes within the last 24 hours
+	// required for /health to return 503. Values <= 0 disable 503 on episode download errors
+	// (reporting status="degraded" with HTTP 200 instead).
+	HealthMaxFailedEpisodes int `toml:"health_max_failed_episodes"`
 }
 
 const defaultHealthMaxFeedAge = 24 * time.Hour
@@ -83,8 +88,9 @@ func New(cfg Config, storage http.FileSystem, database db.Storage, options ...Op
 	}
 
 	srv := Server{
-		db:               database,
-		healthMaxFeedAge: cfg.healthMaxFeedAge(),
+		db:                      database,
+		healthMaxFeedAge:        cfg.healthMaxFeedAge(),
+		healthMaxFailedEpisodes: cfg.HealthMaxFailedEpisodes,
 	}
 	for _, option := range options {
 		option(&srv)
@@ -171,6 +177,7 @@ type HealthStatus struct {
 	Status              string     `json:"status"`
 	Timestamp           time.Time  `json:"timestamp"`
 	FailedEpisodes      int        `json:"failed_episodes,omitempty"`
+	MaxFailedEpisodes   int        `json:"max_failed_episodes,omitempty"`
 	LastFeedUpdate      *time.Time `json:"last_feed_update,omitempty"`
 	MaxFeedAgeSeconds   int64      `json:"max_feed_age_seconds,omitempty"`
 	StaleFeedAgeSeconds int64      `json:"stale_feed_age_seconds,omitempty"`
@@ -184,6 +191,9 @@ func (s *Server) healthCheckHandler(w http.ResponseWriter, r *http.Request) {
 	status := HealthStatus{
 		Timestamp:         now,
 		MaxFeedAgeSeconds: int64(maxFeedAge.Seconds()),
+	}
+	if s.healthMaxFailedEpisodes > 0 {
+		status.MaxFailedEpisodes = s.healthMaxFailedEpisodes
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -215,6 +225,7 @@ func (s *Server) healthCheckHandler(w http.ResponseWriter, r *http.Request) {
 		})
 	})
 
+	status.FailedEpisodes = failedCount
 	if !lastFeedUpdate.IsZero() {
 		lastUpdate := lastFeedUpdate
 		status.LastFeedUpdate = &lastUpdate
@@ -226,11 +237,6 @@ func (s *Server) healthCheckHandler(w http.ResponseWriter, r *http.Request) {
 		status.Status = "unhealthy"
 		status.Message = "database error during health check"
 		w.WriteHeader(http.StatusServiceUnavailable)
-	} else if failedCount > 0 {
-		status.Status = "unhealthy"
-		status.FailedEpisodes = failedCount
-		status.Message = fmt.Sprintf("found %d failed downloads in the last 24 hours", failedCount)
-		w.WriteHeader(http.StatusServiceUnavailable)
 	} else if feedCount == 0 || lastFeedUpdate.IsZero() {
 		status.Status = "unhealthy"
 		status.Message = "no successful feed updates recorded"
@@ -239,6 +245,14 @@ func (s *Server) healthCheckHandler(w http.ResponseWriter, r *http.Request) {
 		status.Status = "unhealthy"
 		status.Message = fmt.Sprintf("latest successful feed update is older than %s", maxFeedAge)
 		w.WriteHeader(http.StatusServiceUnavailable)
+	} else if s.healthMaxFailedEpisodes > 0 && failedCount >= s.healthMaxFailedEpisodes {
+		status.Status = "unhealthy"
+		status.Message = fmt.Sprintf("found %d failed downloads in the last 24 hours (threshold %d)", failedCount, s.healthMaxFailedEpisodes)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	} else if failedCount > 0 {
+		status.Status = "degraded"
+		status.Message = fmt.Sprintf("feed updates are healthy; %d episode download(s) failed in the last 24 hours", failedCount)
+		w.WriteHeader(http.StatusOK)
 	} else {
 		status.Status = "healthy"
 		status.Message = "recent feed updates and downloads look healthy"

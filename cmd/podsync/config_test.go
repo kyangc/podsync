@@ -24,6 +24,7 @@ vimeo = ["321", "456"]
 port = 80
 data_dir = "test/data/"
 health_max_feed_age = "2h"
+health_max_failed_episodes = 5
 
 [database]
 dir = "/home/user/db/"
@@ -67,6 +68,7 @@ timeout = 15
 	assert.Equal(t, "test/data/", config.Server.DataDir)
 	assert.EqualValues(t, 80, config.Server.Port)
 	assert.EqualValues(t, 2*time.Hour, config.Server.HealthMaxFeedAge)
+	assert.Equal(t, 5, config.Server.HealthMaxFailedEpisodes)
 
 	assert.Equal(t, "/home/user/db/", config.Database.Dir)
 

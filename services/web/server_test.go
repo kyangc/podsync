@@ -321,16 +321,105 @@ func TestHealthEndpointDetectsFailedDownloadWithBuilderFeedIdentity(t *testing.T
 	require.Equal(t, http.StatusServiceUnavailable, response.Code)
 	var status HealthStatus
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &status))
+	assert.Equal(t, "unhealthy", status.Status)
+	assert.Equal(t, 1, status.FailedEpisodes)
+
+	require.NoError(t, database.RecordFeedUpdateSuccess(context.Background(), "youtube-feed", time.Now()))
+	response = httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil))
+	require.Equal(t, http.StatusOK, response.Code)
+	status = HealthStatus{}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &status))
+	assert.Equal(t, "degraded", status.Status)
 	assert.Equal(t, 1, status.FailedEpisodes)
 
 	require.NoError(t, database.UpdateEpisode("youtube-feed", "episode", func(episode *model.Episode) error {
 		episode.Status = model.EpisodeDownloaded
 		return nil
 	}))
-	require.NoError(t, database.RecordFeedUpdateSuccess(context.Background(), "youtube-feed", time.Now()))
 	response = httptest.NewRecorder()
 	server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil))
-	assert.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, http.StatusOK, response.Code)
+	status = HealthStatus{}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &status))
+	assert.Equal(t, "healthy", status.Status)
+	assert.Equal(t, 0, status.FailedEpisodes)
+}
+
+func TestHealthEndpointFailedEpisodesThreshold(t *testing.T) {
+	now := time.Now().UTC()
+	db := &healthDB{
+		feeds: []*model.Feed{
+			{ID: "recent", LastSuccessfulUpdate: now.Add(-15 * time.Minute)},
+		},
+		episodes: map[string][]*model.Episode{
+			"recent": {
+				{ID: "ep-1", PubDate: now.Add(-1 * time.Hour), Status: model.EpisodeError},
+				{ID: "ep-2", PubDate: now.Add(-2 * time.Hour), Status: model.EpisodeError},
+			},
+		},
+	}
+
+	srv := New(Config{
+		Port:                    8080,
+		Path:                    "feeds",
+		HealthMaxFailedEpisodes: 3,
+	}, &mockFileSystem{}, db)
+
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var status HealthStatus
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &status))
+	assert.Equal(t, "degraded", status.Status)
+	assert.Equal(t, 2, status.FailedEpisodes)
+	assert.Equal(t, 3, status.MaxFailedEpisodes)
+
+	db.episodes["recent"] = append(db.episodes["recent"], &model.Episode{
+		ID: "ep-3", PubDate: now.Add(-30 * time.Minute), Status: model.EpisodeError,
+	})
+
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	status = HealthStatus{}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &status))
+	assert.Equal(t, "unhealthy", status.Status)
+	assert.Equal(t, 3, status.FailedEpisodes)
+	assert.Equal(t, 3, status.MaxFailedEpisodes)
+	assert.Contains(t, status.Message, "threshold 3")
+}
+
+func TestHealthEndpointStaleFeedTakesPrecedenceOverDegraded(t *testing.T) {
+	now := time.Now().UTC()
+	db := &healthDB{
+		feeds: []*model.Feed{
+			{ID: "stale", UpdatedAt: now, LastSuccessfulUpdate: now.Add(-3 * time.Hour)},
+		},
+		episodes: map[string][]*model.Episode{
+			"stale": {
+				{ID: "ep-1", PubDate: now.Add(-30 * time.Minute), Status: model.EpisodeError},
+			},
+		},
+	}
+
+	srv := New(Config{
+		Port:             8080,
+		Path:             "feeds",
+		HealthMaxFeedAge: 2 * time.Hour,
+	}, &mockFileSystem{}, db)
+
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	var status HealthStatus
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &status))
+	assert.Equal(t, "unhealthy", status.Status)
+	assert.Equal(t, 1, status.FailedEpisodes)
+	assert.Contains(t, status.Message, "latest successful feed update is older")
 }
 
 func TestHealthEndpointRejectsDiscoveryWithoutCompletedFeedUpdate(t *testing.T) {
