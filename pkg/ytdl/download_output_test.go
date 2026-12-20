@@ -109,3 +109,21 @@ func TestMetadataJSONOutputIsNotTruncated(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, title, metadata.Title)
 }
+
+func TestYouTubeBotRejectionDetection(t *testing.T) {
+	assert.True(t, YouTubeBotRejection("ERROR: [youtube] abc: Sign in to confirm you\u2019re not a bot."))
+	assert.True(t, YouTubeBotRejection("ERROR: [youtube] abc: Sign in to confirm you're not a bot."))
+	assert.False(t, YouTubeBotRejection("ERROR: HTTP Error 403: Forbidden"))
+
+	path := filepath.Join(t.TempDir(), "bot.log")
+	raw := "[youtube] abc: Downloading webpage\nERROR: [youtube] abc: Sign in to confirm you\u2019re not a bot.\n"
+	require.NoError(t, os.WriteFile(path, []byte(raw), 0600))
+	t.Setenv("PODSYNC_TEST_CAPTURE_FILE", path)
+	dl := commandFixture(t, "cat \"$PODSYNC_TEST_CAPTURE_FILE\"\nexit 1\n")
+	dl.timeout = 5 * time.Second
+	_, err := dl.Download(context.Background(), &feed.Config{Format: model.FormatAudio}, &model.Episode{ID: "episode"})
+	require.Error(t, err)
+	provider, ok := err.(BotRejectionProvider)
+	require.True(t, ok)
+	assert.True(t, provider.IsYouTubeBotRejection())
+}

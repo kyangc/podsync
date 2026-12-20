@@ -1057,3 +1057,134 @@ func testFeedResult() *model.Feed {
 		Episodes:    []*model.Episode{testEpisode()},
 	}
 }
+
+func TestYouTubeBotRejectionExponentialBackoffAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.NewBadger(&db.Config{Dir: t.TempDir()})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, database.Close()) })
+
+	feedConfig := testFeedConfig()
+	feedConfig.PageSize = 1
+	ep1 := testEpisode()
+	ep1.ID = "bot-ep"
+	ep2 := testEpisode()
+	ep2.ID = "fresh-ep"
+	ep2.PubDate = ep1.PubDate.Add(-time.Minute)
+
+	require.NoError(t, database.AddFeed(ctx, feedConfig.ID, &model.Feed{
+		ID:       feedConfig.ID,
+		Episodes: []*model.Episode{ep1, ep2},
+	}))
+
+	current := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
+	botErr := errors.New("ERROR: [youtube] bot-ep: Sign in to confirm you\u2019re not a bot.")
+	sink := &recordingEventSink{}
+	storage := &hookFS{}
+	downloader := &sequenceDownloader{
+		results: []downloadResult{
+			{err: botErr},
+			{err: botErr},
+			{body: "recovered-audio"},
+		},
+	}
+	manager := &Manager{
+		downloader:      downloader,
+		db:              database,
+		fs:              storage,
+		remoteEventSink: sink,
+		now:             func() time.Time { return current },
+	}
+
+	// Attempt 1: bot rejection sets RetryCount=1 and 2h backoff.
+	require.NoError(t, manager.downloadEpisodes(ctx, feedConfig, []*model.Episode{ep1}))
+	stored, err := database.GetEpisode(ctx, feedConfig.ID, ep1.ID)
+	require.NoError(t, err)
+	assert.Equal(t, model.EpisodeError, stored.Status)
+	assert.Equal(t, 1, stored.RetryCount)
+	assert.Equal(t, "youtube_bot_rejection", stored.LastErrorCode)
+	assert.Equal(t, current.Add(2*time.Hour), stored.NextRetryAt)
+	require.Len(t, sink.events, 1)
+	assert.Equal(t, "youtube_bot_rejection", sink.events[0].ErrorCode)
+
+	// AddFeed must preserve backoff metadata on existing episode.
+	require.NoError(t, database.AddFeed(ctx, feedConfig.ID, &model.Feed{
+		ID:       feedConfig.ID,
+		Episodes: []*model.Episode{ep1, ep2},
+	}))
+
+	// 1h later: bot-ep is skipped and does not consume pageSize=1, so fresh-ep is queued.
+	current = current.Add(1 * time.Hour)
+	queued, err := manager.fetchEpisodes(ctx, feedConfig)
+	require.NoError(t, err)
+	require.Len(t, queued, 1)
+	assert.Equal(t, ep2.ID, queued[0].ID)
+
+	// At +2h: bot-ep becomes due again; second failure backs off for 4h.
+	current = current.Add(1 * time.Hour)
+	queued, err = manager.fetchEpisodes(ctx, feedConfig)
+	require.NoError(t, err)
+	require.Len(t, queued, 1)
+	assert.Equal(t, ep1.ID, queued[0].ID)
+
+	require.NoError(t, manager.downloadEpisodes(ctx, feedConfig, queued))
+	stored, err = database.GetEpisode(ctx, feedConfig.ID, ep1.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 2, stored.RetryCount)
+	assert.Equal(t, current.Add(4*time.Hour), stored.NextRetryAt)
+
+	// At +4h: bot-ep succeeds and clears backoff state.
+	current = current.Add(4 * time.Hour)
+	queued, err = manager.fetchEpisodes(ctx, feedConfig)
+	require.NoError(t, err)
+	require.Len(t, queued, 1)
+	assert.Equal(t, ep1.ID, queued[0].ID)
+
+	require.NoError(t, manager.downloadEpisodes(ctx, feedConfig, queued))
+	stored, err = database.GetEpisode(ctx, feedConfig.ID, ep1.ID)
+	require.NoError(t, err)
+	assert.Equal(t, model.EpisodeDownloaded, stored.Status)
+	assert.Zero(t, stored.RetryCount)
+	assert.True(t, stored.NextRetryAt.IsZero())
+	assert.Empty(t, stored.LastErrorCode)
+}
+
+func TestYouTubeBotRejectionBackoffScheduleCapsAt24Hours(t *testing.T) {
+	assert.Equal(t, 2*time.Hour, youtubeBotRejectionBackoff(1))
+	assert.Equal(t, 4*time.Hour, youtubeBotRejectionBackoff(2))
+	assert.Equal(t, 8*time.Hour, youtubeBotRejectionBackoff(3))
+	assert.Equal(t, 16*time.Hour, youtubeBotRejectionBackoff(4))
+	assert.Equal(t, 24*time.Hour, youtubeBotRejectionBackoff(5))
+	assert.Equal(t, 24*time.Hour, youtubeBotRejectionBackoff(10))
+}
+
+func TestNonBotDownloadErrorDoesNotBackoff(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.NewBadger(&db.Config{Dir: t.TempDir()})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, database.Close()) })
+
+	feedConfig := testFeedConfig()
+	ep := testEpisode()
+	require.NoError(t, database.AddFeed(ctx, feedConfig.ID, &model.Feed{
+		ID:       feedConfig.ID,
+		Episodes: []*model.Episode{ep},
+	}))
+
+	sink := &recordingEventSink{}
+	manager := &Manager{
+		downloader:      &sequenceDownloader{results: []downloadResult{{err: errors.New("network reset")}}},
+		db:              database,
+		fs:              &hookFS{},
+		remoteEventSink: sink,
+	}
+	require.NoError(t, manager.downloadEpisodes(ctx, feedConfig, []*model.Episode{ep}))
+	stored, err := database.GetEpisode(ctx, feedConfig.ID, ep.ID)
+	require.NoError(t, err)
+	assert.Equal(t, model.EpisodeError, stored.Status)
+	assert.Zero(t, stored.RetryCount)
+	assert.True(t, stored.NextRetryAt.IsZero())
+	assert.Equal(t, "download_failed", stored.LastErrorCode)
+	require.Len(t, sink.events, 1)
+	assert.Equal(t, "download_failed", sink.events[0].ErrorCode)
+}

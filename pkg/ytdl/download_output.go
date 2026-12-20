@@ -28,6 +28,7 @@ type downloadOutput struct {
 	scanTail    string
 	retryReason string
 	rateLimited bool
+	botRejected bool
 	rawBytes    int64
 	started     time.Time
 }
@@ -100,6 +101,9 @@ func (o *downloadOutput) observeDiagnostic(p []byte) {
 	o.markStage()
 	if strings.Contains(window, "HTTP Error 429") {
 		o.rateLimited = true
+	}
+	if YouTubeBotRejection(window) {
+		o.botRejected = true
 	}
 	reason := YouTubeDownloadRetryReason(window)
 	if retryPriority(reason) > retryPriority(o.retryReason) {

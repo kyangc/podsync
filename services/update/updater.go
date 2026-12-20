@@ -77,6 +77,7 @@ type Manager struct {
 	remoteEventSink            RemoteEventSink
 	remoteFeedMetadataReporter RemoteFeedMetadataReporter
 	builderFactory             feedBuilderFactory
+	now                        func() time.Time
 }
 
 func NewUpdater(
@@ -375,11 +376,49 @@ func (u *Manager) providerKey(provider model.Provider) (string, error) {
 	return keyProvider.Get(), nil
 }
 
+func (u *Manager) currentTime() time.Time {
+	if u.now != nil {
+		return u.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func youtubeBotRejectionBackoff(retryCount int) time.Duration {
+	switch {
+	case retryCount <= 1:
+		return 2 * time.Hour
+	case retryCount == 2:
+		return 4 * time.Hour
+	case retryCount == 3:
+		return 8 * time.Hour
+	case retryCount == 4:
+		return 16 * time.Hour
+	default:
+		return 24 * time.Hour
+	}
+}
+
+func isYouTubeBotRejection(feedConfig *feed.Config, err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	info, parseErr := builder.ParseURL(feedConfig.URL)
+	if parseErr != nil || info.Provider != model.ProviderYoutube {
+		return false
+	}
+	var provider ytdl.BotRejectionProvider
+	if errors.As(err, &provider) {
+		return provider.IsYouTubeBotRejection()
+	}
+	return ytdl.YouTubeBotRejection(err.Error())
+}
+
 func (u *Manager) fetchEpisodes(ctx context.Context, feedConfig *feed.Config) ([]*model.Episode, error) {
 	var (
 		feedID       = feedConfig.ID
 		downloadList []*model.Episode
 		pageSize     = feedConfig.PageSize
+		now          = u.currentTime()
 	)
 
 	log.WithField("page_size", pageSize).Info("fetching episodes for download")
@@ -392,6 +431,15 @@ func (u *Manager) fetchEpisodes(ctx context.Context, feedConfig *feed.Config) ([
 		if episode.Status != model.EpisodeNew && episode.Status != model.EpisodeError {
 			// File already downloaded
 			logger.Infof("skipping due to already downloaded")
+			return nil
+		}
+
+		if episode.Status == model.EpisodeError && !episode.NextRetryAt.IsZero() && now.Before(episode.NextRetryAt) {
+			logger.WithFields(log.Fields{
+				"retry_count":     episode.RetryCount,
+				"next_retry_at":   episode.NextRetryAt.UTC().Format(time.RFC3339),
+				"last_error_code": episode.LastErrorCode,
+			}).Info("skipping episode in retry backoff")
 			return nil
 		}
 
@@ -462,6 +510,9 @@ func (u *Manager) downloadEpisodes(ctx context.Context, feedConfig *feed.Config,
 			if err := u.db.UpdateEpisode(feedID, episode.ID, func(episode *model.Episode) error {
 				episode.Size = size
 				episode.Status = model.EpisodeDownloaded
+				episode.RetryCount = 0
+				episode.NextRetryAt = time.Time{}
+				episode.LastErrorCode = ""
 				return nil
 			}); err != nil {
 				logger.WithError(err).Error("failed to update file info")
@@ -502,12 +553,17 @@ func (u *Manager) downloadEpisodes(ctx context.Context, feedConfig *feed.Config,
 				logger.Warn("server responded with a 'Too Many Requests' error")
 				break
 			}
+			botRejected := isYouTubeBotRejection(feedConfig, err)
+			errorCode := "download_failed"
+			if botRejected {
+				errorCode = "youtube_bot_rejection"
+			}
 			u.recordRemoteEvent(model.RemoteEventDraft{
 				Level:          model.RemoteEventError,
 				Type:           model.RemoteEventDownloadFailed,
 				FeedID:         feedID,
 				LocalEpisodeID: episode.ID,
-				ErrorCode:      "download_failed",
+				ErrorCode:      errorCode,
 				ErrorDetail:    err.Error(),
 			})
 
@@ -536,6 +592,20 @@ func (u *Manager) downloadEpisodes(ctx context.Context, feedConfig *feed.Config,
 			}
 			if err := u.db.UpdateEpisode(feedID, episode.ID, func(episode *model.Episode) error {
 				episode.Status = model.EpisodeError
+				episode.LastErrorCode = errorCode
+				if botRejected {
+					episode.RetryCount++
+					backoff := youtubeBotRejectionBackoff(episode.RetryCount)
+					episode.NextRetryAt = u.currentTime().Add(backoff)
+					logger.WithFields(log.Fields{
+						"retry_count":   episode.RetryCount,
+						"backoff":       backoff.String(),
+						"next_retry_at": episode.NextRetryAt.UTC().Format(time.RFC3339),
+					}).Warn("backing off YouTube bot-rejected episode")
+				} else {
+					episode.RetryCount = 0
+					episode.NextRetryAt = time.Time{}
+				}
 				return nil
 			}); err != nil {
 				return err
@@ -584,6 +654,9 @@ func (u *Manager) downloadEpisodes(ctx context.Context, feedConfig *feed.Config,
 		if err := u.db.UpdateEpisode(feedID, episode.ID, func(episode *model.Episode) error {
 			episode.Size = fileSize
 			episode.Status = model.EpisodeDownloaded
+			episode.RetryCount = 0
+			episode.NextRetryAt = time.Time{}
+			episode.LastErrorCode = ""
 			return nil
 		}); err != nil {
 			return err

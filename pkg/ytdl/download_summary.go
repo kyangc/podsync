@@ -73,6 +73,7 @@ type downloadError struct {
 	summary     DownloadSummary
 	cause       error
 	retryReason string
+	botRejected bool
 }
 
 // RetryReasonProvider keeps classification independent of retained error text.
@@ -81,10 +82,16 @@ type RetryReasonProvider interface {
 	DownloadRetryReason() string
 }
 
+// BotRejectionProvider reports whether yt-dlp output contained a YouTube bot check rejection.
+type BotRejectionProvider interface {
+	IsYouTubeBotRejection() bool
+}
+
 func (e *downloadError) Error() string                    { return e.message }
 func (e *downloadError) Unwrap() error                    { return e.cause }
 func (e *downloadError) DownloadSummary() DownloadSummary { return e.summary }
 func (e *downloadError) DownloadRetryReason() string      { return e.retryReason }
+func (e *downloadError) IsYouTubeBotRejection() bool      { return e.botRejected }
 
 func commandErrorDetail(output string, err error) string {
 	if strings.TrimSpace(output) == "" {
@@ -176,6 +183,12 @@ func recordBilibiliSummary(ctx context.Context, timeout time.Duration, operation
 		Stage: summary.Stage, ErrorKind: kind, Failed: err != nil, ElapsedMS: time.Since(started).Milliseconds(),
 		QueueMS: summary.QueueWait.Milliseconds(), ExtractMS: summary.ExtractOffsetMS, MediaMS: summary.MediaOffsetMS,
 		PostprocessMS: summary.PostprocessOffsetMS, NoDataBlocks: summary.NoDataBlocks})
+}
+
+// YouTubeBotRejection reports whether diagnostic output indicates a YouTube bot verification rejection.
+func YouTubeBotRejection(message string) bool {
+	normalized := strings.ReplaceAll(strings.ToLower(message), "\u2019", "'")
+	return strings.Contains(normalized, "sign in to confirm you're not a bot")
 }
 
 // YouTubeDownloadRetryReason classifies diagnostic output. Provider selection

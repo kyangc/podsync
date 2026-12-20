@@ -309,7 +309,7 @@ func (dl *YoutubeDl) Download(ctx context.Context, feedConfig *feed.Config, epis
 
 		log.Error(output)
 
-		return nil, &downloadError{message: commandErrorDetail(output, err), summary: summary, cause: err, retryReason: capture.retryReason}
+		return nil, &downloadError{message: commandErrorDetail(output, err), summary: summary, cause: err, retryReason: capture.retryReason, botRejected: capture.botRejected}
 	}
 
 	// filePath now with the final extension
